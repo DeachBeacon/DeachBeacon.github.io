@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MobileViTv2 在 XCZU19EG 上的分心驾驶检测</title>
+<meta name="description" content="我们在 XCZU19EG 开发板上部署了 MobileViTv2-0.75，用它做分心驾驶检测。单张图片的推理时间从大约 33 秒降到了大约 0.53 秒。">
+<meta name="theme-color" content="#F7F5F0">
+<meta property="og:type" content="website">
+<meta property="og:title" content="MobileViTv2 在 XCZU19EG 上的分心驾驶检测">
+<meta property="og:description" content="单张图片的推理时间从大约 33 秒降到了大约 0.53 秒，300 张板端实测准确率 87.00%。">
+<meta property="og:image" content="https://deachbeacon.github.io/assets/img/share.webp">
+<link rel="icon" href="assets/img/favicon.svg">
+<link rel="preload" href="fonts/noto-serif-sc-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <h1 class="lead">
+      <span class="lead-line">我们在 XCZU19EG 开发板上部署了 MobileViTv2-0.75。</span>
+      <span class="lead-line">我们用这个模型来识别驾驶员有没有分心驾驶。</span>
+      <span class="lead-line">我们改了模型里的 Unfold/Fold 算子。</span>
+      <span class="lead-line">我们又把模型切成六段，让 PL DPU 和 ARM CPU 协同计算。</span>
+      <span class="lead-line">单张图片的推理时间从大约 33 秒降到了大约 0.53 秒。</span>
+    </h1>
+
+    <dl class="stats">
+      <div class="stat">
+        <dt>单张端到端耗时</dt>
+        <dd><span class="num" data-count="526.43" data-decimals="2">526.43</span><span class="unit">ms</span></dd>
+      </div>
+      <div class="stat">
+        <dt>相对最初的纯 PS 方案</dt>
+        <dd><span class="num" data-count="62.69" data-decimals="2">62.69</span><span class="unit">×</span></dd>
+      </div>
+      <div class="stat">
+        <dt>300 张板端实测准确率</dt>
+        <dd><span class="num" data-count="87.00" data-decimals="2">87.00</span><span class="unit">%</span></dd>
+      </div>
+    </dl>
+
+    <p class="platform">ALINX Z19 开发板 · Zynq UltraScale+ XCZU19EG · Vitis AI 1.2</p>
+  </div>
+</header>
+
+<nav class="toc" aria-label="目录">
+  <div class="wrap">
+    <ol>
+      <li><a href="#problem"><span class="toc-num">01</span>问题</a></li>
+      <li><a href="#operator"><span class="toc-num">02</span>算子改进</a></li>
+      <li><a href="#split"><span class="toc-num">03</span>异构切分</a></li>
+      <li><a href="#board"><span class="toc-num">04</span>板端工程</a></li>
+      <li><a href="#result"><span class="toc-num">05</span>结果</a></li>
+      <li><a href="#limit"><span class="toc-num">06</span>局限与下一步</a></li>
+      <li><a href="#ref"><span class="toc-num">07</span>资料</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<section id="problem" class="section">
+  <div class="wrap">
+    <h2 class="sec-title"><span class="sec-num">01</span>问题</h2>
+    <p>分心驾驶检测要跑在车上。推理要在本地完成，车内图像不能上传到云端。单张图片的推理时间要压到一秒以内。</p>
+    <p>我们在部署时遇到三个难点。</p>
+    <ol class="issues">
+      <li>
+        <h3>算子不支持</h3>
+        <p>MobileViTv2 里的 GroupNorm、可分离自注意力和张量重排超出了 Vitis AI 1.2 编译器和 DPU 硬件的支持范围。整网无法一次编译通过。</p>
+      </li>
+      <li>
+        <h3>推理太慢</h3>
+        <p>我们把整网放到 ARM 上逐节点执行。单张图片要算大约 33 秒。</p>
+      </li>
+      <li>
+        <h3>精度有代价</h3>
+        <p>模型切分以后，INT8 量化会带来精度损失。我们用校准和偏置修正补偿了这部分损失。</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section id="operator" class="section">
+  <div class="wrap">
+    <h2 class="sec-title"><span class="sec-num">02</span>算子改进</h2>
+    <p>MobileViTv2 用 F.unfold 把特征图切成小块。它再用 F.fold 把小块拼回特征图。这两个算子依赖通用的 Im2Col 和 Col2Im。编译工具对它们的支持不一致。有的后端会直接编译失败。</p>
+    <p>我们换了一种实现。输入特征图的长和宽都能被 patch 边长整除时，F.unfold 和 PixelUnshuffle 的结果相同。F.fold 和 PixelShuffle 的结果也相同。这两个算子只做内存重排。我们用 reshape、permute、reshape 三步实现它们。</p>
+    <p>这个替换不增加参数，也不增加乘加运算。</p>
+
+    <figure class="uf" data-uf>
+      <div class="uf-stage" data-uf-stage aria-hidden="true"></div>
+      <figcaption>图 1　6×6 的特征图被切成 9 个 2×2 的 patch。每个 patch 的四个像素搬进通道维，9 个 patch 变成 9 个 token。</figcaption>
+      <button class="uf-replay" type="button" data-uf-replay>再看一遍</button>
+    </figure>
+
+    <h3 class="sub-title">Unfold 的四个步骤</h3>
+    <ol class="steps">
+      <li>
+        <span class="step-n">1</span>
+        <span class="step-op">reshape</span>
+        <span class="step-shape">(B, C, H, W) → (B, C, n<sub>h</sub>, s, n<sub>w</sub>, s)</span>
+        <span class="step-move">只改元数据</span>
+      </li>
+      <li>
+        <span class="step-n">2</span>
+        <span class="step-op">permute</span>
+        <span class="step-shape">(B, C, n<sub>h</sub>, s, n<sub>w</sub>, s) → (B, C, s, s, n<sub>h</sub>, n<sub>w</sub>)</span>
+        <span class="step-move">只改元数据</span>
+      </li>
+      <li class="is-copy">
+        <span class="step-n">3</span>
+        <span class="step-op">reshape</span>
+        <span class="step-shape">(B, C, s, s, n<sub>h</sub>, n<sub>w</sub>) → (B, C·p, n<sub>h</sub>, n<sub>w</sub>)</span>
+        <span class="step-move">搬数据</span>
+      </li>
+      <li>
+        <span class="step-n">4</span>
+        <span class="step-op">reshape</span>
+        <span class="step-shape">(B, C·p, n<sub>h</sub>, n<sub>w</sub>) → (B, C, p, N)</span>
+        <span class="step-move">只改元数据</span>
+      </li>
+    </ol>
+    <p class="note">其中 s 是 patch 边长，p = s²，N = n<sub>h</sub> × n<sub>w</sub>。Fold 的四步是这个过程的逆过程，其中第四步搬数据。</p>
+
+    <h3 class="sub-title">论文里的测试结果</h3>
+    <p>论文在 MobileViTv2-1.0 和 ImageNet-1k 上测了这套方法。测试平台是 Intel Core Ultra 9 185H 处理器、RTX 4060 显卡和 FMQL 30TAI 的 NPU 仿真器。三种实现的 Top-1 准确率都是 77.86%。</p>
+    <dl class="paper-stats">
+      <div><dt>CPU</dt><dd>端到端耗时少 9.1%</dd></div>
+      <div><dt>GPU</dt><dd>端到端耗时少 3.2%–3.7%</dd></div>
+      <div><dt>NPU 仿真器</dt><dd>比卷积模拟方案少 18.5%</dd></div>
+    </dl>
+    <p class="note">这些数字来自论文的测试平台，不是 XCZU19EG 板端的结果。</p>
+  </div>
+</section>
+
+<section id="split" class="section">
+  <div class="wrap">
+    <h2 class="sec-title"><span class="sec-num">03</span>异构切分</h2>
+    <p>XCZU19EG 里有两部分算力。一部分是四核 ARM Cortex-A53，我们叫它 PS。另一部分是可编程逻辑，我们叫它 PL。PL 上实例化了两个 B4096 架构的 DPU 核。DPU 只能跑卷积、深度可分离卷积、池化和激活。</p>
+    <p>很多方案把模型切成两段。前段跑在 DPU 上，后段跑在 PS 上。MobileViTv2 有三个 Transformer 块。三个块之间夹着两个纯卷积的下采样块 mv2_4 和 mv2_5。两段式切分会把这两个块留在 CPU 上。</p>
+    <p>我们把模型切成六段。三段卷积跑在 DPU 上，三段含注意力的部分跑在 PS 上。六段交替执行。</p>
+
+    <figure class="pipeline-figure">
+      <div class="pipeline-wrap" data-pipeline>
+        <span class="pipeline-token" aria-hidden="true"></span>
+        <ol class="pipeline">
+        <li class="seg seg--dpu">
+          <span class="seg-head"><span class="seg-name">front</span><span class="tag tag--dpu">DPU</span><span class="seg-time">23.34 ms</span></span>
+          <span class="seg-spec">1×256×256×3 → 1×32×32×96 · INT8，scale=32</span>
+        </li>
+        <li class="seg seg--ps">
+          <span class="seg-head"><span class="seg-name">ps1</span><span class="tag tag--ps">PS</span><span class="seg-time">171.44 ms</span></span>
+          <span class="seg-spec">1×32×32×96 → 1×32×32×192 · FP32</span>
+        </li>
+        <li class="seg seg--dpu">
+          <span class="seg-head"><span class="seg-name">mv2_4</span><span class="tag tag--dpu">DPU</span><span class="seg-time">19.73 ms</span></span>
+          <span class="seg-spec">1×32×32×192 → 1×16×16×288 · INT8，scale=1</span>
+        </li>
+        <li class="seg seg--ps">
+          <span class="seg-head"><span class="seg-name">ps2</span><span class="tag tag--ps">PS</span><span class="seg-time">183.25 ms</span></span>
+          <span class="seg-spec">1×16×16×288 → 1×16×16×288 · FP32</span>
+        </li>
+        <li class="seg seg--dpu">
+          <span class="seg-head"><span class="seg-name">mv2_5</span><span class="tag tag--dpu">DPU</span><span class="seg-time">8.75 ms</span></span>
+          <span class="seg-spec">1×16×16×288 → 1×8×8×384 · INT8，scale=1</span>
+        </li>
+        <li class="seg seg--ps">
+          <span class="seg-head"><span class="seg-name">ps3</span><span class="tag tag--ps">PS</span><span class="seg-time">78.91 ms</span></span>
+          <span class="seg-spec">1×8×8×384 → 1×10 · FP32</span>
+        </li>
+        </ol>
+      </div>
+      <figcaption>图 2　六段交替执行。三段 DPU 一共 51.82 毫秒，三段 PS 一共 433.59 毫秒。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="board" class="section">
+  <div class="wrap">
+    <h2 class="sec-title"><span class="sec-num">04</span>板端工程</h2>
+    <p>板端只有 PetaLinux、Python 3.7、NumPy、OpenCV 和 N2Cube。我们没有装 TensorFlow。三个 PS 段由我们自己写的 NumPy 模块执行。</p>
+    <p>第一个做法是图融合。加载模型时，程序把推理 BN 和 BiasAdd 融进前一层卷积。程序也删掉 Identity 和 StopGradient 这类直通节点。</p>
+    <p>第二个做法是重写算子。程序用分组 Reshape、均值方差归约和仿射组合实现 GroupNorm。程序用矩阵乘实现可分离自注意力。1×1 卷积直接转成矩阵乘。常规卷积先做 im2col 再转成矩阵乘。这些矩阵乘交给 OpenBLAS。</p>
+    <p>第三个做法是引用计数。程序统计每个中间张量还剩几个消费者。计数归零时，程序立刻释放这块内存。</p>
+
+    <h3 class="sub-title">把精度救回来</h3>
+    <p>六段切分带来了新的问题。我们把 mv2_4 和 mv2_5 搬上 DPU 以后，整网准确率从 85% 掉到了 79%。前一段的量化误差会累积。特征的范围也和原来不一样。</p>
+    <p>我们没有重新训练模型。我们做了一轮闭环。</p>
+
+    <ol class="loop">
+      <li>我们在板端采集真实的中间特征。</li>
+      <li>程序把同一份特征送进浮点子图和量化子图，按通道统计均值偏差。</li>
+      <li>程序用这个偏差修正 front 段和 mv2_4 段末层卷积的偏置。</li>
+      <li>我们重新编译，再跑一遍六段全链路。</li>
+    </ol>
+    <p>板端 300 张的准确率回到 87.00%。</p>
+  </div>
+</section>
+
+<section id="result" class="section">
+  <div class="wrap">
+    <h2 class="sec-title"><span class="sec-num">05</span>结果</h2>
+
+    <h3 class="sub-title">五个阶段</h3>
+    <ol class="stages">
+      <li>
+        <span class="stage-n">阶段 1</span>
+        <span class="stage-name">初始纯 PS</span>
+        <span class="stage-desc">未链接 OpenBLAS，逐节点解释执行。</span>
+        <span class="stage-nums"><span>91.33%</span><span>约 33,000 ms</span><span>1.00×</span></span>
+      </li>
+      <li>
+        <span class="stage-n">阶段 2</span>
+        <span class="stage-name">front 段上 DPU</span>
+        <span class="stage-desc">后段保留原始 NumpyPSTail。</span>
+        <span class="stage-nums"><span>90.63%</span><span>19,280.56 ms</span><span>1.71×</span></span>
+      </li>
+      <li>
+        <span class="stage-n">阶段 3</span>
+        <span class="stage-name">深度优化纯 PS</span>
+        <span class="stage-desc">全网六段都在 PS 上跑，链接 OpenBLAS，做图融合和 im2col。</span>
+        <span class="stage-nums"><span>91.33%</span><span>1,956.12 ms</span><span>16.87×</span></span>
+      </li>
+      <li>
+        <span class="stage-n">阶段 4</span>
+        <span class="stage-name">两段式</span>
+        <span class="stage-desc">front 段上 DPU，后段用优化后的 FastTail。</span>
+        <span class="stage-nums"><span>85.00%</span><span>745.41 ms</span><span>44.27×</span></span>
+      </li>
+      <li class="is-final">
+        <span class="stage-n">阶段 5</span>
+        <span class="stage-name">最终六段</span>
+        <span class="stage-desc">三段 DPU 跑 INT8，做了 CLE 和偏置校正。三段 PS 用 FusedTail。</span>
+        <span class="stage-nums"><span>87.00%</span><span>526.43 ms</span><span>62.69×</span></span>
+      </li>
+    </ol>
+    <p class="note">每张卡片的三个数字依次是准确率、端到端耗时和相对阶段 1 的加速比。</p>
+
+    <h3 class="sub-title">逐段耗时</h3>
+    <ul class="bars">
+      <li>
+        <span class="bar-head"><span class="bar-name">front</span><span class="tag tag--dpu">DPU</span><span class="bar-val">23.34 ms</span><span class="bar-gain">57.26×</span></span>
+        <span class="bar-track"><span class="bar-fill bar-fill--dpu" style="--pct:4.81%"></span></span>
+      </li>
+      <li>
+        <span class="bar-head"><span class="bar-name">ps1</span><span class="tag tag--ps">PS</span><span class="bar-val">171.44 ms</span><span class="bar-gain">1.00×</span></span>
+        <span class="bar-track"><span class="bar-fill bar-fill--ps" style="--pct:35.32%"></span></span>
+      </li>
+      <li>
+        <span class="bar-head"><span class="bar-name">mv2_4</span><span class="tag tag--dpu">DPU</span><span class="bar-val">19.73 ms</span><span class="bar-gain">4.25×</span></span>
+        <span class="bar-track"><span class="bar-fill bar-fill--dpu" style="--pct:4.06%"></span></span>
+      </li>
+      <li>
+        <span class="bar-head"><span class="bar-name">ps2</span><span class="tag tag--ps">PS</span><span class="bar-val">183.25 ms</span><span class="bar-gain">1.07×</span></span>
+        <span class="bar-track"><span class="bar-fill bar-fill--ps" style="--pct:37.75%"></span></span>
+      </li>
+      <li>
+        <span class="bar-head"><span class="bar-name">mv2_5</span><span class="tag tag--dpu">DPU</span><span class="bar-val">8.75 ms</span><span class="bar-gain">4.34×</span></span>
+        <span class="bar-track"><span class="bar-fill bar-fill--dpu" style="--pct:1.80%"></span></span>
+      </li>
+      <li>
+        <span class="bar-head"><span class="bar-name">ps3</span><span class="tag tag--ps">PS</span><span class="bar-val">78.91 ms</span><span class="bar-gain">1.15×</span></span>
+        <span class="bar-track"><span class="bar-fill bar-fill--ps" style="--pct:16.26%"></span></span>
+      </li>
+    </ul>
+    <p class="note">条形长度是各段在 485.41 毫秒里的占比。右侧的倍数是相对深度优化纯 PS 方案的加速比。预处理另外占 41.02 毫秒。</p>
+
+    <h3 class="sub-title">逐类准确率</h3>
+    <ul class="bars bars--class">
+      <li><span class="bar-head"><span class="bar-name">c0 安全驾驶</span><span class="bar-val">26/33 · 78.79%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:78.79%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c1 右手发短信</span><span class="bar-val">23/30 · 76.67%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:76.67%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c2 右手通话</span><span class="bar-val">26/31 · 83.87%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:83.87%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c3 左手发短信</span><span class="bar-val">31/31 · 100%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:100%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c4 左手通话</span><span class="bar-val">29/31 · 93.55%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:93.55%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c5 操作中控收音机</span><span class="bar-val">27/30 · 90.00%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:90%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c6 饮用饮料</span><span class="bar-val">26/31 · 83.87%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:83.87%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c7 向后排取物</span><span class="bar-val">24/27 · 88.89%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:88.89%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c8 整理头发或仪容</span><span class="bar-val">27/27 · 100%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:100%"></span></span></li>
+      <li><span class="bar-head"><span class="bar-name">c9 与乘客交谈</span><span class="bar-val">22/29 · 75.86%</span></span><span class="bar-track"><span class="bar-fill" style="--pct:75.86%"></span></span></li>
+    </ul>
+    <p class="note">测试集一共 300 张，模型答对 261 张，准确率 87.00%。平均预测置信度 86.50%。300 张测试集同时是量化校准集，87.00% 这个数字偏乐观。</p>
+
+    <figure class="photo">
+      <img src="assets/img/setup.webp" alt="桌上放着 ALINX Z19 开发板，后面是一台显示器，右侧是一台笔记本。" width="879" height="659" loading="lazy" decoding="async">
+      <figcaption>图 3　实验平台：ALINX Z19 开发板、显示器和调试用的笔记本。</figcaption>
+    </figure>
+    <figure class="photo">
+      <img src="assets/img/board.webp" alt="ALINX Z19 开发板的俯视图，板子中央是带风扇的散热片。" width="789" height="592" loading="lazy" decoding="async">
+      <figcaption>图 4　ALINX Z19 开发板，板上的芯片是 XCZU19EG。</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="limit" class="section">
+  <div class="wrap">
+    <h2 class="sec-title"><span class="sec-num">06</span>局限与下一步</h2>
+    <p>PS 段占了 82.4% 的时间。它现在是整个系统的瓶颈。</p>
+    <p>论文方法的加速只在论文的三个平台上测过。我们没有在 XCZU19EG 上单独做替换前后的对比。</p>
+    <p>下一步我们打算做三件事。</p>
+    <ol class="next">
+      <li>第一件事是把 FusedTail 里的 GroupNorm、自注意力和 im2col 用 C++ 和 ARM NEON 重写。</li>
+      <li>第二件事是用 Vitis HLS 把 GroupNorm 和矩阵乘做成 PL 上的协处理 IP。</li>
+      <li>第三件事是接 MIPI 或 USB 摄像头，直接处理视频流。</li>
+    </ol>
+    <p>这三件事做完，吞吐率有望到 10 FPS 以上。</p>
+  </div>
+</section>
+
+<section id="ref" class="section">
+  <div class="wrap">
+    <h2 class="sec-title"><span class="sec-num">07</span>资料</h2>
+    <dl class="refs">
+      <dt>论文</dt>
+      <dd>Efficient MobileViTv2 Deployment via Memory-Rearrangement-Based Unfold/Fold Substitution。在投。</dd>
+      <dt>本站源码</dt>
+      <dd><a href="https://github.com/DeachBeacon/DeachBeacon.github.io">github.com/<wbr>DeachBeacon/<wbr>DeachBeacon.github.io</a></dd>
+    </dl>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <p>本页的数据来自 XCZU19EG 板端 300 张测试集的实测结果。</p>
+  </div>
+</footer>
+
+<script src="vendor/gsap.min.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>
